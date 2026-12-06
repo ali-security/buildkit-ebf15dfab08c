@@ -2,8 +2,10 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -185,6 +187,86 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "darwin" {
+		// readFile needs a read-only snapshot mount, which fails on darwin with
+		// "not implemented: failed to mount ... [rbind ro]" (snapshot/localmounter_darwin.go)
+		t.Skip("read-only snapshot mounts are not implemented on darwin")
+	}
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	name := "escape" + identity.NewID()
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../../../" + name}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer ref.Release(context.WithoutCancel(ctx))
+
+	// the file must be written inside the snapshot under its base name
+	dt, err := readFile(ctx, ref, name)
+	require.NoError(t, err)
+	require.Equal(t, []byte("content1"), dt)
+}
+
+func TestHTTPGetFileNameTraversal(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name     string
+		url      string
+		filename string
+		resp     *http.Response
+		want     string
+	}
+
+	contentDisposition := func(v string) *http.Response {
+		return &http.Response{Header: http.Header{"Content-Disposition": []string{v}}}
+	}
+
+	tests := []testCase{
+		{name: "manual_traversal", url: "http://example.com/foo", filename: "../../escape", want: "escape"},
+		{name: "manual_absolute", url: "http://example.com/foo", filename: "/etc/escape", want: "escape"},
+		{name: "manual_dot_dot", url: "http://example.com/foo", filename: "..", want: "download"},
+		{name: "manual_control", url: "http://example.com/foo", filename: "a\nb", want: "download"},
+		{name: "content_disposition_traversal", url: "http://example.com/foo", resp: contentDisposition(`attachment; filename="../../escape"`), want: "escape"},
+		{name: "content_disposition_dot_dot", url: "http://example.com/foo", resp: contentDisposition(`attachment; filename=".."`), want: "download"},
+		{name: "url_dot_dot", url: "http://example.com/..", want: "download"},
+		{name: "url_plain", url: "http://example.com/a/b/foo.txt", want: "foo.txt"},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{name: "manual_windows_traversal", url: "http://example.com/foo", filename: "..\\..\\escape", want: "escape"},
+			testCase{name: "url_windows_traversal", url: "http://example.com/a%5C..%5C..%5Cescape", want: "escape"},
+		)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, getFileName(tt.url, tt.filename, tt.resp))
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {
