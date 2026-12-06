@@ -14,8 +14,10 @@ Vagrant.configure("2") do |config|
       freebsd-version -kru
       kldload nullfs
       # switching to "release_2" ensures compatibility with the current Vagrant box
-      sed -i '' 's/latest/release_2/' /usr/local/etc/pkg/repos/FreeBSD.conf
-      pkg install -y git runj
+      # release_2 has since been removed from the pkg mirrors; release_3 is the oldest 14.x set left,
+      # and it is built for a newer 14.x than the box's 14.0, hence IGNORE_OSVERSION
+      sed -i '' 's/latest/release_3/' /usr/local/etc/pkg/repos/FreeBSD.conf
+      IGNORE_OSVERSION=yes pkg install -y git runj
       mkdir -p /vagrant/coverage /vagrant/.tmp/logs
     SHELL
   end
